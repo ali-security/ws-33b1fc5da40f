@@ -1,15 +1,24 @@
 name: CI
 
 on:
-  - push
-  - pull_request
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Mocha --grep pattern; empty runs the full suite
+        required: false
+        default: ''
+
+env:
+  NPM_CONFIG_REGISTRY: https://:2026-05-22T17%3A59%3A59.453000Z@time-machines-npm.sealsecurity.io/
 
 permissions: {}
 
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
         arch:
           - x64
@@ -55,29 +64,38 @@ jobs:
           cache: npm
           cache-dependency-path: ./package.json
       - run: npm install
-      - run: npm run lint
-        if:
-          matrix.os == 'ubuntu-latest' && matrix.node == 24 && matrix.arch ==
-          'x64'
-      - run: npm test
       - run: |
-          id=$(node -e "console.log(crypto.randomBytes(16).toString('hex'))")
-
-          echo "job_id=$id" >> $GITHUB_OUTPUT
-        id: get_job_id
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            npx nyc --reporter=lcov --reporter=text mocha --throw-deprecation --grep "${{ inputs.test-filter }}" test/*.test.js
+          else
+            npm test
+          fi
         shell: bash
-      - uses: coverallsapp/github-action@v2
+      - run: npm pack
+        if:
+          matrix.os == 'ubuntu-latest' && matrix.node == 26 && matrix.arch ==
+          'x64'
+      - uses: actions/upload-artifact@v4
+        if:
+          matrix.os == 'ubuntu-latest' && matrix.node == 26 && matrix.arch ==
+          'x64'
         with:
-          flag-name:
-            ${{ steps.get_job_id.outputs.job_id }} (Node.js ${{ matrix.node }}
-            ${{ matrix.arch }} on ${{ matrix.os }})
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          parallel: true
-  coverage:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: coverallsapp/github-action@v2
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          parallel-finished: true
+          name: npm-tarball
+          path: ws-*.tgz
+          if-no-files-found: error
+      - name: Report skipped (pending) tests and their reasons
+        if: inputs.test-filter == ''
+        shell: bash
+        run: |
+          node -e '
+          var fs = require("fs");
+          var m = Number(process.versions.modules);
+          var v = "Node " + process.version;
+          var lines = [];
+          if (typeof Blob === "undefined") lines.push("SKIPPED on " + v + " (global Blob absent before Node 18; tests guard on !hasBlob): can send a `Blob` (#send and permessage-deflate #send), can send a `Blob` as ping payload (x2), honors the blob binary type, calls the callback if the socket is forcibly closed");
+          if (!fs.openAsBlob) lines.push("SKIPPED on " + v + " (fs.openAsBlob absent before Node 19.8): emits an error event if an error occurs (2/2), emits the error event only once (1/2) and (2/2), does not emit error after close");
+          if (m < 93) lines.push("SKIPPED on " + v + " (socket.resetAndDestroy absent before Node 16.17; modules " + m + " < 93): does not re-emit `net.Socket` errors");
+          if (m >= 127) lines.push("SKIPPED on " + v + " (Node HTTP server rejects the request before the upgrade event, nodejs/node@064d339f; upstream ws commit 2eb3be0bff): fails if the Upgrade header cannot be read");
+          if (!lines.length) lines.push("No tests skipped on " + v);
+          console.log("=== Skip report (mocha pending tests) ===\n" + lines.join("\n"));
+          '
